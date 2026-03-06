@@ -1,0 +1,1140 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8"/>
+<meta name="viewport" content="width=device-width, initial-scale=1.0"/>
+<title>Golden Gate Bridge – 3D Voxel Simulation</title>
+<style>
+*{margin:0;padding:0;box-sizing:border-box;}
+body{overflow:hidden;background:#000;font-family:'Segoe UI',system-ui,sans-serif;color:#fff;}
+canvas{display:block;}
+#ui{position:fixed;top:16px;right:16px;width:260px;background:rgba(10,10,20,0.82);backdrop-filter:blur(12px);border-radius:14px;padding:18px 20px;z-index:100;border:1px solid rgba(255,255,255,0.08);box-shadow:0 8px 32px rgba(0,0,0,0.5);}
+#ui h2{font-size:13px;letter-spacing:1.5px;text-transform:uppercase;opacity:0.55;margin-bottom:14px;font-weight:500;}
+.ctrl{margin-bottom:14px;}
+.ctrl label{display:flex;justify-content:space-between;font-size:12px;margin-bottom:5px;opacity:0.8;}
+.ctrl label span{opacity:0.5;font-variant-numeric:tabular-nums;}
+input[type=range]{-webkit-appearance:none;width:100%;height:5px;border-radius:3px;background:rgba(255,255,255,0.12);outline:none;}
+input[type=range]::-webkit-slider-thumb{-webkit-appearance:none;width:16px;height:16px;border-radius:50%;background:#e8543e;cursor:pointer;box-shadow:0 0 8px rgba(232,84,62,0.5);}
+#info{position:fixed;bottom:16px;left:16px;font-size:11px;opacity:0.35;z-index:100;}
+#fps{position:fixed;top:16px;left:16px;font-size:12px;opacity:0.5;z-index:100;font-variant-numeric:tabular-nums;}
+</style>
+<script type="importmap">
+{
+  "imports": {
+    "three": "https://cdn.jsdelivr.net/npm/three@0.160.0/build/three.module.js",
+    "three/addons/": "https://cdn.jsdelivr.net/npm/three@0.160.0/examples/jsm/"
+  }
+}
+</script>
+</head>
+<body>
+<div id="ui">
+  <h2>Controls</h2>
+  <div class="ctrl">
+    <label>Time of Day <span id="vTime">12:00</span></label>
+    <input type="range" id="sTime" min="0" max="24" step="0.1" value="12"/>
+  </div>
+  <div class="ctrl">
+    <label>Fog Density <span id="vFog">30</span></label>
+    <input type="range" id="sFog" min="0" max="100" step="1" value="30"/>
+  </div>
+  <div class="ctrl">
+    <label>Traffic Density <span id="vTraffic">50</span></label>
+    <input type="range" id="sTraffic" min="0" max="100" step="1" value="50"/>
+  </div>
+  <div class="ctrl">
+    <label>Camera Zoom <span id="vZoom">1.0</span></label>
+    <input type="range" id="sZoom" min="0.3" max="3" step="0.05" value="1"/>
+  </div>
+</div>
+<div id="fps">-- FPS</div>
+<div id="info">Golden Gate Bridge · Three.js Voxel Simulation</div>
+
+<script type="module">
+import * as THREE from 'three';
+import { OrbitControls } from 'three/addons/controls/OrbitControls.js';
+import { EffectComposer } from 'three/addons/postprocessing/EffectComposer.js';
+import { RenderPass } from 'three/addons/postprocessing/RenderPass.js';
+import { UnrealBloomPass } from 'three/addons/postprocessing/UnrealBloomPass.js';
+
+// ─── GLOBALS ───
+let scene, camera, renderer, composer, controls, bloomPass;
+let clock = new THREE.Clock();
+let timeOfDay = 12, fogDensity = 30, trafficDensity = 50, cameraZoom = 1;
+
+// Meshes / groups
+let sunLight, ambientLight, hemiLight;
+let waterMesh, skyDome;
+let bridgeGroup, carsInstancedMesh, carLightsInstancedMesh;
+let shipGroup, birdGroup, cityGroup;
+let fogParticles;
+let streetLights = [];
+let bridgeBeacons = [];
+
+// Constants – bridge dimensions (approximate scale: 1 unit ≈ 1 meter)
+const BRIDGE_LENGTH = 2740;       // main span ~1280m + approaches
+const MAIN_SPAN = 1280;
+const TOWER_HEIGHT = 227;
+const TOWER_WIDTH = 27;
+const TOWER_DEPTH = 10;
+const DECK_WIDTH = 27;
+const DECK_HEIGHT = 4;
+const DECK_Y = 67;               // roadway height
+const CABLE_SAG = 143;           // sag below tower top
+const PIER_HEIGHT = 67;
+const NUM_SUSPENDERS = 80;       // per side of main span
+const SCALE = 0.1;               // scale everything down for manageability
+
+const S = SCALE;
+
+// ─── INIT ───
+function init() {
+  // Renderer
+  renderer = new THREE.WebGLRenderer({ antialias: true, powerPreference: 'high-performance' });
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  renderer.setPixelRatio(Math.min(window.devicePixelRatio, 2));
+  renderer.toneMapping = THREE.ACESFilmicToneMapping;
+  renderer.toneMappingExposure = 1.0;
+  renderer.shadowMap.enabled = true;
+  renderer.shadowMap.type = THREE.PCFSoftShadowMap;
+  document.body.prepend(renderer.domElement);
+
+  // Scene
+  scene = new THREE.Scene();
+  scene.fog = new THREE.FogExp2(0x88aabb, 0.00015);
+
+  // Camera
+  camera = new THREE.PerspectiveCamera(55, window.innerWidth / window.innerHeight, 0.5, 5000);
+  camera.position.set(80 * S, 120 * S, 350 * S);
+
+  // Controls
+  controls = new OrbitControls(camera, renderer.domElement);
+  controls.target.set(0, DECK_Y * S * 0.5, 0);
+  controls.enableDamping = true;
+  controls.dampingFactor = 0.06;
+  controls.maxPolarAngle = Math.PI * 0.48;
+  controls.minDistance = 20 * S;
+  controls.maxDistance = 1200 * S;
+  controls.update();
+
+  // Post-processing
+  composer = new EffectComposer(renderer);
+  composer.addPass(new RenderPass(scene, camera));
+  bloomPass = new UnrealBloomPass(
+    new THREE.Vector2(window.innerWidth, window.innerHeight),
+    0.3, 0.4, 0.85
+  );
+  composer.addPass(bloomPass);
+
+  // Build scene
+  createLights();
+  createSkyDome();
+  createWater();
+  createBridge();
+  createTerrain();
+  createCity();
+  createCars();
+  createShips();
+  createBirds();
+  createFogParticles();
+
+  // Events
+  window.addEventListener('resize', onResize);
+  setupUI();
+
+  animate();
+}
+
+// ─── LIGHTS ───
+function createLights() {
+  sunLight = new THREE.DirectionalLight(0xffeedd, 2.0);
+  sunLight.position.set(200 * S, 300 * S, 100 * S);
+  sunLight.castShadow = true;
+  sunLight.shadow.mapSize.set(2048, 2048);
+  const d = 400 * S;
+  sunLight.shadow.camera.left = -d;
+  sunLight.shadow.camera.right = d;
+  sunLight.shadow.camera.top = d;
+  sunLight.shadow.camera.bottom = -d;
+  sunLight.shadow.camera.far = 1500 * S;
+  sunLight.shadow.bias = -0.001;
+  scene.add(sunLight);
+
+  ambientLight = new THREE.AmbientLight(0x334466, 0.4);
+  scene.add(ambientLight);
+
+  hemiLight = new THREE.HemisphereLight(0x88bbff, 0x443322, 0.6);
+  scene.add(hemiLight);
+}
+
+// ─── SKY DOME ───
+function createSkyDome() {
+  const geo = new THREE.SphereGeometry(2000 * S, 32, 16);
+  const mat = new THREE.ShaderMaterial({
+    side: THREE.BackSide,
+    uniforms: {
+      uSunDir: { value: new THREE.Vector3(0, 1, 0) },
+      uTopColor: { value: new THREE.Color(0x0066cc) },
+      uHorizonColor: { value: new THREE.Color(0xffccaa) },
+      uBottomColor: { value: new THREE.Color(0x334455) },
+    },
+    vertexShader: `
+      varying vec3 vWorldPos;
+      void main(){
+        vec4 wp = modelMatrix * vec4(position, 1.0);
+        vWorldPos = wp.xyz;
+        gl_Position = projectionMatrix * viewMatrix * wp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uTopColor;
+      uniform vec3 uHorizonColor;
+      uniform vec3 uBottomColor;
+      uniform vec3 uSunDir;
+      varying vec3 vWorldPos;
+      void main(){
+        vec3 dir = normalize(vWorldPos);
+        float y = dir.y;
+        vec3 col;
+        if(y > 0.0){
+          col = mix(uHorizonColor, uTopColor, pow(y, 0.5));
+        } else {
+          col = mix(uHorizonColor, uBottomColor, pow(-y, 0.4));
+        }
+        // Sun glow
+        float sunDot = max(dot(dir, normalize(uSunDir)), 0.0);
+        col += vec3(1.0, 0.85, 0.5) * pow(sunDot, 64.0) * 2.0;
+        col += vec3(1.0, 0.6, 0.3) * pow(sunDot, 8.0) * 0.3;
+        gl_FragColor = vec4(col, 1.0);
+      }
+    `,
+    depthWrite: false,
+  });
+  skyDome = new THREE.Mesh(geo, mat);
+  scene.add(skyDome);
+}
+
+// ─── WATER ───
+function createWater() {
+  const geo = new THREE.PlaneGeometry(4000 * S, 4000 * S, 256, 256);
+  const mat = new THREE.ShaderMaterial({
+    uniforms: {
+      uTime: { value: 0 },
+      uSunDir: { value: new THREE.Vector3(0, 1, 0.3) },
+      uWaterColor: { value: new THREE.Color(0x1a4a5a) },
+      uSkyColor: { value: new THREE.Color(0x88bbdd) },
+      uFogColor: { value: new THREE.Color(0x88aabb) },
+      uFogDensity: { value: 0.00015 },
+      uCamPos: { value: new THREE.Vector3() },
+    },
+    vertexShader: `
+      uniform float uTime;
+      varying vec3 vWorldPos;
+      varying vec3 vNormal;
+      varying float vFogDepth;
+      
+      // Simple wave functions
+      vec3 wave(vec3 p){
+        float w = 0.0;
+        w += sin(p.x * 0.02 + uTime * 0.8) * 1.2;
+        w += sin(p.z * 0.015 + uTime * 0.6) * 1.5;
+        w += sin((p.x + p.z) * 0.03 + uTime * 1.2) * 0.6;
+        w += sin(p.x * 0.06 - uTime * 1.0) * 0.3;
+        p.y += w;
+        return p;
+      }
+      
+      void main(){
+        vec3 pos = position;
+        vec3 wp = (modelMatrix * vec4(pos, 1.0)).xyz;
+        wp = wave(wp);
+        
+        // Compute normal via finite differences
+        float eps = 0.5;
+        vec3 wpx = wave((modelMatrix * vec4(pos + vec3(eps,0,0), 1.0)).xyz);
+        vec3 wpz = wave((modelMatrix * vec4(pos + vec3(0,0,eps), 1.0)).xyz);
+        vNormal = normalize(cross(wpz - wp, wpx - wp));
+        
+        vWorldPos = wp;
+        vec4 mvp = viewMatrix * vec4(wp, 1.0);
+        vFogDepth = -mvp.z;
+        gl_Position = projectionMatrix * mvp;
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uSunDir;
+      uniform vec3 uWaterColor;
+      uniform vec3 uSkyColor;
+      uniform vec3 uFogColor;
+      uniform float uFogDensity;
+      uniform vec3 uCamPos;
+      
+      varying vec3 vWorldPos;
+      varying vec3 vNormal;
+      varying float vFogDepth;
+      
+      void main(){
+        vec3 N = normalize(vNormal);
+        vec3 V = normalize(uCamPos - vWorldPos);
+        vec3 L = normalize(uSunDir);
+        vec3 H = normalize(L + V);
+        
+        float fresnel = pow(1.0 - max(dot(N, V), 0.0), 3.0) * 0.7 + 0.1;
+        float spec = pow(max(dot(N, H), 0.0), 256.0) * 2.0;
+        float diffuse = max(dot(N, L), 0.0) * 0.3;
+        
+        vec3 col = mix(uWaterColor, uSkyColor, fresnel);
+        col += diffuse * uWaterColor;
+        col += spec * vec3(1.0, 0.95, 0.8);
+        
+        // Fog
+        float fogFactor = 1.0 - exp(-uFogDensity * uFogDensity * vFogDepth * vFogDepth);
+        col = mix(col, uFogColor, clamp(fogFactor, 0.0, 1.0));
+        
+        gl_FragColor = vec4(col, 0.92);
+      }
+    `,
+    transparent: true,
+    depthWrite: true,
+  });
+  waterMesh = new THREE.Mesh(geo, mat);
+  waterMesh.rotation.x = -Math.PI / 2;
+  waterMesh.position.y = -1 * S;
+  scene.add(waterMesh);
+}
+
+// ─── BRIDGE ───
+function createBridge() {
+  bridgeGroup = new THREE.Group();
+  
+  const bridgeRed = new THREE.Color(0xc0362c);
+  const bridgeRedDark = new THREE.Color(0x8a2820);
+  
+  // Voxel-style material with slight roughness
+  const towerMat = new THREE.MeshStandardMaterial({ color: bridgeRed, roughness: 0.55, metalness: 0.3 });
+  const towerMatDark = new THREE.MeshStandardMaterial({ color: bridgeRedDark, roughness: 0.6, metalness: 0.3 });
+  const deckMat = new THREE.MeshStandardMaterial({ color: 0x555555, roughness: 0.7, metalness: 0.1 });
+  const cableMat = new THREE.MeshStandardMaterial({ color: bridgeRed, roughness: 0.4, metalness: 0.5 });
+  const pierMat = new THREE.MeshStandardMaterial({ color: 0x888888, roughness: 0.8, metalness: 0.1 });
+  
+  // Tower positions (center of each tower)
+  const tower1Z = -MAIN_SPAN / 2 * S;
+  const tower2Z = MAIN_SPAN / 2 * S;
+  
+  // ── TOWERS ──
+  function createTower(z) {
+    const towerGroup = new THREE.Group();
+    
+    // Main tower legs (two vertical columns)
+    const legW = 5 * S, legD = 5 * S, legH = TOWER_HEIGHT * S;
+    const legGeo = new THREE.BoxGeometry(legW, legH, legD);
+    
+    const legSpacing = DECK_WIDTH * 0.4 * S;
+    
+    for (let side = -1; side <= 1; side += 2) {
+      const leg = new THREE.Mesh(legGeo, towerMat);
+      leg.position.set(side * legSpacing, legH / 2, z);
+      leg.castShadow = true;
+      leg.receiveShadow = true;
+      towerGroup.add(leg);
+      
+      // Art-deco stepped top
+      for (let i = 0; i < 4; i++) {
+        const stepW = legW * (1 - i * 0.12);
+        const stepH = 6 * S;
+        const stepGeo = new THREE.BoxGeometry(stepW, stepH, legD * (1 - i * 0.1));
+        const step = new THREE.Mesh(stepGeo, i % 2 === 0 ? towerMat : towerMatDark);
+        step.position.set(side * legSpacing, legH + i * stepH + stepH / 2, z);
+        step.castShadow = true;
+        towerGroup.add(step);
+      }
+      
+      // Decorative vertical ribs on legs
+      for (let r = 0; r < 3; r++) {
+        const ribGeo = new THREE.BoxGeometry(0.6 * S, legH * 0.8, 1 * S);
+        const rib = new THREE.Mesh(ribGeo, towerMatDark);
+        rib.position.set(side * legSpacing + (r - 1) * 1.8 * S, legH * 0.45, z + legD / 2 + 0.3 * S);
+        towerGroup.add(rib);
+        const rib2 = rib.clone();
+        rib2.position.z = z - legD / 2 - 0.3 * S;
+        towerGroup.add(rib2);
+      }
+    }
+    
+    // Cross braces (art-deco style with multiple horizontal bars)
+    const bracePositions = [DECK_Y * S, TOWER_HEIGHT * 0.55 * S, TOWER_HEIGHT * 0.78 * S, TOWER_HEIGHT * S];
+    bracePositions.forEach((by, i) => {
+      const braceW = legSpacing * 2;
+      const braceH = (i === 0 ? 4 : 3) * S;
+      const braceGeo = new THREE.BoxGeometry(braceW, braceH, legD * 0.8);
+      const brace = new THREE.Mesh(braceGeo, i % 2 === 0 ? towerMat : towerMatDark);
+      brace.position.set(0, by, z);
+      brace.castShadow = true;
+      towerGroup.add(brace);
+      
+      // Art-deco arch detail on lower braces
+      if (i < 2) {
+        const archGeo = new THREE.BoxGeometry(braceW * 0.6, 2 * S, legD * 0.4);
+        const arch = new THREE.Mesh(archGeo, towerMatDark);
+        arch.position.set(0, by - braceH / 2 - 1 * S, z);
+        towerGroup.add(arch);
+      }
+    });
+    
+    // Tower beacon light
+    const beaconGeo = new THREE.SphereGeometry(1.5 * S, 8, 8);
+    const beaconMat = new THREE.MeshStandardMaterial({ color: 0xff3333, emissive: 0xff2200, emissiveIntensity: 0 });
+    const beacon = new THREE.Mesh(beaconGeo, beaconMat);
+    beacon.position.set(0, (TOWER_HEIGHT + 26) * S, z);
+    towerGroup.add(beacon);
+    bridgeBeacons.push(beacon);
+    
+    return towerGroup;
+  }
+  
+  bridgeGroup.add(createTower(tower1Z));
+  bridgeGroup.add(createTower(tower2Z));
+  
+  // ── PIERS ──
+  function createPier(z) {
+    const pierGroup = new THREE.Group();
+    const pw = DECK_WIDTH * 0.7 * S, pd = 12 * S, ph = PIER_HEIGHT * S;
+    // Stepped pier base
+    for (let i = 0; i < 3; i++) {
+      const scale = 1 + i * 0.15;
+      const stepH = (i === 0 ? ph : 8 * S);
+      const pGeo = new THREE.BoxGeometry(pw * scale, stepH, pd * scale);
+      const p = new THREE.Mesh(pGeo, pierMat);
+      p.position.set(0, (i === 0 ? ph / 2 : -i * 5 * S), z);
+      p.receiveShadow = true;
+      pierGroup.add(p);
+    }
+    return pierGroup;
+  }
+  
+  bridgeGroup.add(createPier(tower1Z));
+  bridgeGroup.add(createPier(tower2Z));
+  
+  // ── DECK ──
+  // Main span + side spans
+  const totalLength = BRIDGE_LENGTH * S;
+  const deckGeo = new THREE.BoxGeometry(DECK_WIDTH * S, DECK_HEIGHT * S, totalLength);
+  const deck = new THREE.Mesh(deckGeo, deckMat);
+  deck.position.set(0, DECK_Y * S, 0);
+  deck.castShadow = true;
+  deck.receiveShadow = true;
+  bridgeGroup.add(deck);
+  
+  // Road surface detail
+  const roadGeo = new THREE.BoxGeometry(DECK_WIDTH * 0.9 * S, 0.3 * S, totalLength);
+  const roadMat = new THREE.MeshStandardMaterial({ color: 0x333333, roughness: 0.9 });
+  const road = new THREE.Mesh(roadGeo, roadMat);
+  road.position.set(0, DECK_Y * S + DECK_HEIGHT * S / 2 + 0.15 * S, 0);
+  bridgeGroup.add(road);
+  
+  // Lane divider
+  const dividerGeo = new THREE.BoxGeometry(0.3 * S, 0.5 * S, totalLength);
+  const dividerMat = new THREE.MeshStandardMaterial({ color: 0xddcc44, emissive: 0x443300, emissiveIntensity: 0.1 });
+  const divider = new THREE.Mesh(dividerGeo, dividerMat);
+  divider.position.set(0, DECK_Y * S + DECK_HEIGHT * S / 2 + 0.4 * S, 0);
+  bridgeGroup.add(divider);
+  
+  // Deck railings
+  for (let side = -1; side <= 1; side += 2) {
+    const railGeo = new THREE.BoxGeometry(0.5 * S, 2 * S, totalLength);
+    const rail = new THREE.Mesh(railGeo, towerMat);
+    rail.position.set(side * DECK_WIDTH / 2 * S, DECK_Y * S + DECK_HEIGHT / 2 * S + 1 * S, 0);
+    bridgeGroup.add(rail);
+  }
+  
+  // ── MAIN CABLES ──
+  function createMainCable(xOff) {
+    const cablePoints = [];
+    const towerTopY = TOWER_HEIGHT * S;
+    const segments = 120;
+    
+    // Side span: start anchor -> tower1
+    const anchorZ = -BRIDGE_LENGTH / 2 * S;
+    const anchorY = DECK_Y * S;
+    
+    // Full cable from anchor to anchor through both towers
+    for (let i = 0; i <= segments; i++) {
+      const t = i / segments;
+      const z = -BRIDGE_LENGTH / 2 * S + t * BRIDGE_LENGTH * S;
+      
+      let y;
+      const t1z = tower1Z;
+      const t2z = tower2Z;
+      
+      if (z < t1z) {
+        // Approach span 1 (Marin side)
+        const lt = (z - anchorZ) / (t1z - anchorZ);
+        y = THREE.MathUtils.lerp(anchorY, towerTopY, lt);
+        // Add catenary sag
+        y -= Math.sin(lt * Math.PI) * CABLE_SAG * 0.3 * S;
+      } else if (z > t2z) {
+        // Approach span 2 (SF side)
+        const endZ = BRIDGE_LENGTH / 2 * S;
+        const lt = (z - t2z) / (endZ - t2z);
+        y = THREE.MathUtils.lerp(towerTopY, anchorY, lt);
+        y -= Math.sin(lt * Math.PI) * CABLE_SAG * 0.3 * S;
+      } else {
+        // Main span catenary
+        const lt = (z - t1z) / (t2z - t1z);
+        y = towerTopY - Math.sin(lt * Math.PI) * CABLE_SAG * S;
+      }
+      
+      cablePoints.push(new THREE.Vector3(xOff, y, z));
+    }
+    
+    const curve = new THREE.CatmullRomCurve3(cablePoints);
+    const tubeGeo = new THREE.TubeGeometry(curve, 100, 0.8 * S, 6, false);
+    const cable = new THREE.Mesh(tubeGeo, cableMat);
+    bridgeGroup.add(cable);
+    
+    return cablePoints;
+  }
+  
+  const legSpacing = DECK_WIDTH * 0.4 * S;
+  const cablePointsL = createMainCable(-legSpacing);
+  const cablePointsR = createMainCable(legSpacing);
+  
+  // ── SUSPENDER CABLES ──
+  function createSuspenders(cablePoints, xOff) {
+    const suspGeo = new THREE.CylinderGeometry(0.15 * S, 0.15 * S, 1, 4);
+    const segments = cablePoints.length - 1;
+    
+    // Only in main span region
+    const step = Math.floor(segments / (NUM_SUSPENDERS + 1));
+    for (let i = 1; i <= NUM_SUSPENDERS; i++) {
+      const idx = Math.min(i * step, segments);
+      const pt = cablePoints[idx];
+      if (!pt) continue;
+      
+      const topY = pt.y;
+      const bottomY = DECK_Y * S + DECK_HEIGHT / 2 * S;
+      const height = topY - bottomY;
+      if (height < 2 * S) continue;
+      
+      const susp = new THREE.Mesh(
+        new THREE.CylinderGeometry(0.15 * S, 0.15 * S, height, 4),
+        cableMat
+      );
+      susp.position.set(xOff, bottomY + height / 2, pt.z);
+      bridgeGroup.add(susp);
+    }
+  }
+  
+  createSuspenders(cablePointsL, -legSpacing);
+  createSuspenders(cablePointsR, legSpacing);
+  
+  // ── STREET LIGHTS on deck ──
+  const lightGeo = new THREE.SphereGeometry(0.5 * S, 6, 6);
+  const lightMat = new THREE.MeshStandardMaterial({ color: 0xffffcc, emissive: 0xffdd88, emissiveIntensity: 0 });
+  const poleGeo = new THREE.CylinderGeometry(0.15 * S, 0.2 * S, 5 * S, 4);
+  const poleMat = new THREE.MeshStandardMaterial({ color: 0x444444, roughness: 0.7, metalness: 0.4 });
+  
+  for (let z = -BRIDGE_LENGTH / 2 * S + 20 * S; z < BRIDGE_LENGTH / 2 * S; z += 30 * S) {
+    for (let side = -1; side <= 1; side += 2) {
+      const pole = new THREE.Mesh(poleGeo, poleMat);
+      pole.position.set(side * DECK_WIDTH / 2 * S * 0.85, DECK_Y * S + DECK_HEIGHT / 2 * S + 2.5 * S, z);
+      bridgeGroup.add(pole);
+      
+      const light = new THREE.Mesh(lightGeo, lightMat.clone());
+      light.position.set(side * DECK_WIDTH / 2 * S * 0.85, DECK_Y * S + DECK_HEIGHT / 2 * S + 5.2 * S, z);
+      bridgeGroup.add(light);
+      streetLights.push(light);
+    }
+  }
+  
+  scene.add(bridgeGroup);
+}
+
+// ─── TERRAIN ───
+function createTerrain() {
+  const terrainMat = new THREE.MeshStandardMaterial({ color: 0x4a6741, roughness: 0.9, metalness: 0.0 });
+  const rockMat = new THREE.MeshStandardMaterial({ color: 0x6b5e50, roughness: 0.95 });
+  
+  // Marin Headlands (north side)
+  const marinGeo = new THREE.ConeGeometry(180 * S, 160 * S, 6);
+  const marin = new THREE.Mesh(marinGeo, terrainMat);
+  marin.position.set(-40 * S, -20 * S, -250 * S);
+  marin.receiveShadow = true;
+  scene.add(marin);
+  
+  const marin2Geo = new THREE.ConeGeometry(140 * S, 120 * S, 5);
+  const marin2 = new THREE.Mesh(marin2Geo, terrainMat);
+  marin2.position.set(60 * S, -15 * S, -300 * S);
+  scene.add(marin2);
+  
+  const marin3Geo = new THREE.ConeGeometry(200 * S, 100 * S, 7);
+  const marin3 = new THREE.Mesh(marin3Geo, rockMat);
+  marin3.position.set(-100 * S, -30 * S, -220 * S);
+  scene.add(marin3);
+  
+  // Marin bluff near tower
+  const bluffGeo = new THREE.BoxGeometry(100 * S, 40 * S, 80 * S);
+  const bluff = new THREE.Mesh(bluffGeo, rockMat);
+  bluff.position.set(0, 0, -(BRIDGE_LENGTH / 2 + 30) * S);
+  scene.add(bluff);
+  
+  // SF side peninsula
+  const sfGeo = new THREE.BoxGeometry(300 * S, 30 * S, 200 * S);
+  const sf = new THREE.Mesh(sfGeo, terrainMat);
+  sf.position.set(0, -5 * S, (BRIDGE_LENGTH / 2 + 80) * S);
+  sf.receiveShadow = true;
+  scene.add(sf);
+  
+  // Presidio area (slightly elevated)
+  const presidioGeo = new THREE.ConeGeometry(100 * S, 40 * S, 6);
+  const presidio = new THREE.Mesh(presidioGeo, terrainMat);
+  presidio.position.set(-80 * S, -5 * S, (BRIDGE_LENGTH / 2 + 40) * S);
+  scene.add(presidio);
+}
+
+// ─── CITY (SF Skyline) ───
+function createCity() {
+  cityGroup = new THREE.Group();
+  
+  const buildingCount = 300;
+  const dummy = new THREE.Object3D();
+  
+  // Building geometry & material
+  const bGeo = new THREE.BoxGeometry(1, 1, 1);
+  const bMat = new THREE.MeshStandardMaterial({ color: 0x667788, roughness: 0.7, metalness: 0.3 });
+  const bMatLit = new THREE.MeshStandardMaterial({ color: 0x667788, roughness: 0.7, metalness: 0.3, emissive: 0x221100, emissiveIntensity: 0 });
+  
+  const buildings = new THREE.InstancedMesh(bGeo, bMatLit, buildingCount);
+  buildings.castShadow = true;
+  buildings.receiveShadow = true;
+  
+  const colorAttr = new Float32Array(buildingCount * 3);
+  
+  for (let i = 0; i < buildingCount; i++) {
+    const w = (3 + Math.random() * 8) * S;
+    const h = (10 + Math.random() * 80) * S;
+    const d = (3 + Math.random() * 8) * S;
+    
+    const x = (Math.random() - 0.5) * 250 * S;
+    const z = (BRIDGE_LENGTH / 2 + 60 + Math.random() * 180) * S;
+    
+    dummy.position.set(x, h / 2, z);
+    dummy.scale.set(w, h, d);
+    dummy.updateMatrix();
+    buildings.setMatrixAt(i, dummy.matrix);
+    
+    // Slight color variation
+    const shade = 0.5 + Math.random() * 0.3;
+    colorAttr[i * 3] = shade * 0.5;
+    colorAttr[i * 3 + 1] = shade * 0.55;
+    colorAttr[i * 3 + 2] = shade * 0.65;
+  }
+  
+  buildings.instanceMatrix.needsUpdate = true;
+  buildings.geometry.setAttribute('color', new THREE.InstancedBufferAttribute(colorAttr, 3));
+  
+  cityGroup.add(buildings);
+  cityGroup.userData.buildings = buildings;
+  scene.add(cityGroup);
+}
+
+// ─── CARS ───
+const MAX_CARS = 400;
+let carData = [];
+
+function createCars() {
+  // Car body
+  const carGeo = new THREE.BoxGeometry(2.5 * S, 1.5 * S, 4.5 * S);
+  const carMat = new THREE.MeshStandardMaterial({ color: 0xffffff, roughness: 0.4, metalness: 0.3 });
+  carsInstancedMesh = new THREE.InstancedMesh(carGeo, carMat, MAX_CARS);
+  carsInstancedMesh.castShadow = true;
+  carsInstancedMesh.count = 0;
+  scene.add(carsInstancedMesh);
+  
+  // Car lights (small emissive boxes for head/tail lights)
+  const lightGeo = new THREE.BoxGeometry(0.5 * S, 0.4 * S, 0.3 * S);
+  const lightMat = new THREE.MeshStandardMaterial({ color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0 });
+  carLightsInstancedMesh = new THREE.InstancedMesh(lightGeo, lightMat, MAX_CARS * 2);
+  carLightsInstancedMesh.count = 0;
+  scene.add(carLightsInstancedMesh);
+  
+  // Initialize car data
+  const carColors = [0xcc2222, 0x2255cc, 0xeeeeee, 0x222222, 0x888888, 0xcccc33, 0x33aa55, 0xff6600];
+  for (let i = 0; i < MAX_CARS; i++) {
+    const lane = Math.floor(Math.random() * 4); // 0-1: northbound, 2-3: southbound
+    const direction = lane < 2 ? 1 : -1;
+    const x = (-DECK_WIDTH / 2 * 0.7 + (lane + 0.5) * (DECK_WIDTH * 0.7 / 4)) * S;
+    const z = (Math.random() - 0.5) * BRIDGE_LENGTH * S;
+    const speed = (15 + Math.random() * 15) * S * direction;
+    const color = carColors[Math.floor(Math.random() * carColors.length)];
+    
+    carData.push({ x, z, speed, lane, direction, color: new THREE.Color(color) });
+  }
+}
+
+// ─── SHIPS ───
+function createShips() {
+  shipGroup = new THREE.Group();
+  
+  const shipMat = new THREE.MeshStandardMaterial({ color: 0x445566, roughness: 0.6, metalness: 0.4 });
+  const hullMat = new THREE.MeshStandardMaterial({ color: 0x334455, roughness: 0.7, metalness: 0.3 });
+  const containerColors = [0xcc3333, 0x3366cc, 0x33aa44, 0xccaa33, 0xeeeeee];
+  
+  for (let i = 0; i < 5; i++) {
+    const ship = new THREE.Group();
+    
+    // Hull
+    const hullGeo = new THREE.BoxGeometry(8 * S, 4 * S, 35 * S);
+    const hull = new THREE.Mesh(hullGeo, hullMat);
+    hull.position.y = -1 * S;
+    ship.add(hull);
+    
+    // Superstructure
+    const superGeo = new THREE.BoxGeometry(5 * S, 6 * S, 8 * S);
+    const superStr = new THREE.Mesh(superGeo, shipMat);
+    superStr.position.set(0, 2 * S, -10 * S);
+    ship.add(superStr);
+    
+    // Containers
+    for (let c = 0; c < 6; c++) {
+      const cGeo = new THREE.BoxGeometry(6 * S, 3 * S, 4 * S);
+      const cMat = new THREE.MeshStandardMaterial({ 
+        color: containerColors[c % containerColors.length], roughness: 0.6 
+      });
+      const container = new THREE.Mesh(cGeo, cMat);
+      container.position.set(0, 2.5 * S, (c * 4.5 - 4) * S);
+      ship.add(container);
+    }
+    
+    // Navigation lights
+    const navGeo = new THREE.SphereGeometry(0.4 * S, 4, 4);
+    // Port (red)
+    const portLight = new THREE.Mesh(navGeo, new THREE.MeshStandardMaterial({
+      color: 0xff0000, emissive: 0xff0000, emissiveIntensity: 0
+    }));
+    portLight.position.set(-4.5 * S, 3 * S, 0);
+    ship.add(portLight);
+    ship.userData.portLight = portLight;
+    
+    // Starboard (green)
+    const starLight = new THREE.Mesh(navGeo, new THREE.MeshStandardMaterial({
+      color: 0x00ff00, emissive: 0x00ff00, emissiveIntensity: 0
+    }));
+    starLight.position.set(4.5 * S, 3 * S, 0);
+    ship.add(starLight);
+    ship.userData.starLight = starLight;
+    
+    // Masthead (white)
+    const mastLight = new THREE.Mesh(navGeo, new THREE.MeshStandardMaterial({
+      color: 0xffffff, emissive: 0xffffff, emissiveIntensity: 0
+    }));
+    mastLight.position.set(0, 8 * S, -10 * S);
+    ship.add(mastLight);
+    ship.userData.mastLight = mastLight;
+    
+    // Position and movement data
+    const angle = (i / 5) * Math.PI * 2;
+    const radius = (150 + Math.random() * 200) * S;
+    ship.position.set(
+      Math.cos(angle) * radius,
+      0,
+      Math.sin(angle) * radius * 0.5
+    );
+    ship.userData.angle = angle;
+    ship.userData.radius = radius;
+    ship.userData.speed = 0.02 + Math.random() * 0.03;
+    ship.userData.yOffset = i * 0.5;
+    
+    shipGroup.add(ship);
+  }
+  
+  scene.add(shipGroup);
+}
+
+// ─── BIRDS ───
+function createBirds() {
+  birdGroup = new THREE.Group();
+  
+  const birdCount = 30;
+  const wingGeo = new THREE.BufferGeometry();
+  // Simple bird shape: two triangles for wings
+  const verts = new Float32Array([
+    0, 0, 0,  -2 * S, 0.5 * S, -0.5 * S,  -1 * S, 0, -1 * S,
+    0, 0, 0,  2 * S, 0.5 * S, -0.5 * S,   1 * S, 0, -1 * S,
+    0, 0, 0,  0, 0, -1.5 * S,  0, 0.3 * S, -1 * S,
+  ]);
+  wingGeo.setAttribute('position', new THREE.BufferAttribute(verts, 3));
+  wingGeo.computeVertexNormals();
+  
+  const birdMat = new THREE.MeshStandardMaterial({ color: 0x222222, roughness: 0.8, side: THREE.DoubleSide });
+  
+  for (let i = 0; i < birdCount; i++) {
+    const bird = new THREE.Mesh(wingGeo, birdMat);
+    
+    // Flock position
+    bird.userData.basePos = new THREE.Vector3(
+      (Math.random() - 0.5) * 300 * S,
+      (100 + Math.random() * 100) * S,
+      (Math.random() - 0.5) * 300 * S
+    );
+    bird.userData.offset = new THREE.Vector3(
+      Math.random() * 10 * S,
+      Math.random() * 5 * S,
+      Math.random() * 10 * S
+    );
+    bird.userData.speed = 0.5 + Math.random() * 0.5;
+    bird.userData.wingPhase = Math.random() * Math.PI * 2;
+    bird.position.copy(bird.userData.basePos);
+    
+    birdGroup.add(bird);
+  }
+  
+  scene.add(birdGroup);
+}
+
+// ─── FOG PARTICLES ───
+function createFogParticles() {
+  const count = 500;
+  const geo = new THREE.BufferGeometry();
+  const positions = new Float32Array(count * 3);
+  const sizes = new Float32Array(count);
+  
+  for (let i = 0; i < count; i++) {
+    positions[i * 3] = (Math.random() - 0.5) * 800 * S;
+    positions[i * 3 + 1] = Math.random() * 100 * S;
+    positions[i * 3 + 2] = (Math.random() - 0.5) * 600 * S;
+    sizes[i] = 20 + Math.random() * 40;
+  }
+  
+  geo.setAttribute('position', new THREE.BufferAttribute(positions, 3));
+  geo.setAttribute('size', new THREE.BufferAttribute(sizes, 1));
+  
+  const fogMat = new THREE.ShaderMaterial({
+    uniforms: {
+      uColor: { value: new THREE.Color(0xcccccc) },
+      uOpacity: { value: 0.15 },
+      uTime: { value: 0 },
+    },
+    vertexShader: `
+      attribute float size;
+      uniform float uTime;
+      varying float vAlpha;
+      void main(){
+        vec3 pos = position;
+        pos.x += sin(uTime * 0.1 + position.z * 0.01) * 5.0;
+        pos.y += sin(uTime * 0.15 + position.x * 0.01) * 2.0;
+        vec4 mvPos = modelViewMatrix * vec4(pos, 1.0);
+        gl_PointSize = size * (200.0 / -mvPos.z);
+        gl_Position = projectionMatrix * mvPos;
+        vAlpha = 1.0 - smoothstep(0.0, 300.0, -mvPos.z);
+      }
+    `,
+    fragmentShader: `
+      uniform vec3 uColor;
+      uniform float uOpacity;
+      varying float vAlpha;
+      void main(){
+        float d = length(gl_PointCoord - 0.5);
+        if(d > 0.5) discard;
+        float alpha = smoothstep(0.5, 0.0, d) * uOpacity * vAlpha;
+        gl_FragColor = vec4(uColor, alpha);
+      }
+    `,
+    transparent: true,
+    depthWrite: false,
+    blending: THREE.AdditiveBlending,
+  });
+  
+  fogParticles = new THREE.Points(geo, fogMat);
+  scene.add(fogParticles);
+}
+
+// ─── TIME-OF-DAY UPDATE ───
+function updateTimeOfDay(t) {
+  // Sun angle: 0h=nadir, 6h=sunrise, 12h=zenith, 18h=sunset, 24h=nadir
+  const angle = ((t - 6) / 24) * Math.PI * 2;
+  const sunX = Math.cos(angle) * 500 * S;
+  const sunY = Math.sin(angle) * 500 * S;
+  const sunZ = 100 * S;
+  
+  sunLight.position.set(sunX, sunY, sunZ);
+  
+  const sunDir = new THREE.Vector3(sunX, sunY, sunZ).normalize();
+  
+  // Day factor: 1 at noon, 0 at night
+  const dayFactor = Math.max(0, Math.sin(angle));
+  const nightFactor = 1 - dayFactor;
+  
+  // Sun intensity
+  sunLight.intensity = Math.max(0, dayFactor * 2.5);
+  
+  // Sky colors based on time
+  const skyMat = skyDome.material;
+  
+  if (dayFactor > 0.3) {
+    // Day
+    skyMat.uniforms.uTopColor.value.setHex(0x2266cc);
+    skyMat.uniforms.uHorizonColor.value.lerpColors(
+      new THREE.Color(0xffccaa), new THREE.Color(0xaaccff), (dayFactor - 0.3) / 0.7
+    );
+  } else if (dayFactor > 0.05) {
+    // Sunrise/sunset
+    const st = (dayFactor - 0.05) / 0.25;
+    skyMat.uniforms.uTopColor.value.lerpColors(new THREE.Color(0x111133), new THREE.Color(0x2266cc), st);
+    skyMat.uniforms.uHorizonColor.value.lerpColors(new THREE.Color(0xff6633), new THREE.Color(0xffccaa), st * 0.5);
+  } else {
+    // Night
+    skyMat.uniforms.uTopColor.value.setHex(0x050515);
+    skyMat.uniforms.uHorizonColor.value.setHex(0x0a0a20);
+  }
+  skyMat.uniforms.uSunDir.value.copy(sunDir);
+  
+  // Ambient & hemi
+  ambientLight.intensity = 0.15 + dayFactor * 0.4;
+  const ambColor = dayFactor > 0.2 ? 0x445566 : 0x111122;
+  ambientLight.color.setHex(ambColor);
+  
+  hemiLight.intensity = 0.2 + dayFactor * 0.5;
+  hemiLight.color.lerpColors(new THREE.Color(0x111133), new THREE.Color(0x88bbff), dayFactor);
+  hemiLight.groundColor.lerpColors(new THREE.Color(0x111111), new THREE.Color(0x443322), dayFactor);
+  
+  // Fog color
+  const fogColor = new THREE.Color();
+  if (dayFactor > 0.3) {
+    fogColor.lerpColors(new THREE.Color(0x667788), new THREE.Color(0x99bbcc), (dayFactor - 0.3) / 0.7);
+  } else {
+    fogColor.lerpColors(new THREE.Color(0x0a0a15), new THREE.Color(0x667788), dayFactor / 0.3);
+  }
+  scene.fog.color.copy(fogColor);
+  
+  // Water uniforms
+  if (waterMesh) {
+    waterMesh.material.uniforms.uSunDir.value.copy(sunDir);
+    waterMesh.material.uniforms.uFogColor.value.copy(fogColor);
+    const waterCol = new THREE.Color();
+    waterCol.lerpColors(new THREE.Color(0x050a15), new THREE.Color(0x1a5a6a), dayFactor);
+    waterMesh.material.uniforms.uWaterColor.value.copy(waterCol);
+    waterMesh.material.uniforms.uSkyColor.value.copy(skyMat.uniforms.uTopColor.value);
+  }
+  
+  // Night lighting
+  const nightEmissive = nightFactor > 0.5 ? (nightFactor - 0.5) * 2 : 0;
+  
+  // Street lights
+  streetLights.forEach(l => {
+    l.material.emissiveIntensity = nightEmissive * 2.0;
+  });
+  
+  // Bridge beacons
+  bridgeBeacons.forEach(b => {
+    b.material.emissiveIntensity = nightEmissive * 3.0;
+  });
+  
+  // Car lights
+  if (carLightsInstancedMesh) {
+    carLightsInstancedMesh.material.emissiveIntensity = nightEmissive * 1.5;
+  }
+  
+  // Ship nav lights
+  shipGroup.children.forEach(ship => {
+    const intensity = nightEmissive * 2.0;
+    ship.userData.portLight.material.emissiveIntensity = intensity;
+    ship.userData.starLight.material.emissiveIntensity = intensity;
+    ship.userData.mastLight.material.emissiveIntensity = intensity;
+  });
+  
+  // City buildings emissive
+  if (cityGroup.userData.buildings) {
+    cityGroup.userData.buildings.material.emissiveIntensity = nightEmissive * 0.8;
+    cityGroup.userData.buildings.material.emissive.setHex(0xffddaa);
+  }
+  
+  // Tone mapping / bloom for night
+  renderer.toneMappingExposure = 0.7 + dayFactor * 0.6;
+  bloomPass.strength = 0.15 + nightEmissive * 0.6;
+  bloomPass.threshold = dayFactor > 0.3 ? 0.9 : 0.4;
+  
+  // Fog particles opacity
+  if (fogParticles) {
+    fogParticles.material.uniforms.uColor.value.copy(fogColor);
+  }
+}
+
+// ─── ANIMATION LOOP ───
+const dummy = new THREE.Object3D();
+let fpsFrames = 0, fpsTime = 0;
+const fpsEl = document.getElementById('fps');
+
+function animate() {
+  requestAnimationFrame(animate);
+  
+  const dt = clock.getDelta();
+  const elapsed = clock.getElapsedTime();
+  
+  // FPS counter
+  fpsFrames++;
+  fpsTime += dt;
+  if (fpsTime >= 0.5) {
+    fpsEl.textContent = Math.round(fpsFrames / fpsTime) + ' FPS';
+    fpsFrames = 0;
+    fpsTime = 0;
+  }
+  
+  // Update time of day
+  updateTimeOfDay(timeOfDay);
+  
+  // Fog density
+  const baseFog = 0.00003 + (fogDensity / 100) * 0.0008;
+  scene.fog.density = baseFog;
+  if (waterMesh) waterMesh.material.uniforms.uFogDensity.value = baseFog;
+  if (fogParticles) fogParticles.material.uniforms.uOpacity.value = (fogDensity / 100) * 0.4;
+  
+  // Water time
+  if (waterMesh) {
+    waterMesh.material.uniforms.uTime.value = elapsed;
+    waterMesh.material.uniforms.uCamPos.value.copy(camera.position);
+  }
+  
+  // Fog particles time
+  if (fogParticles) fogParticles.material.uniforms.uTime.value = elapsed;
+  
+  // ── Cars ──
+  const activeCars = Math.floor((trafficDensity / 100) * MAX_CARS);
+  carsInstancedMesh.count = activeCars;
+  carLightsInstancedMesh.count = activeCars * 2;
+  
+  const halfBridge = BRIDGE_LENGTH / 2 * S;
+  const deckTop = DECK_Y * S + DECK_HEIGHT / 2 * S + 0.8 * S;
+  
+  for (let i = 0; i < activeCars; i++) {
+    const car = carData[i];
+    car.z += car.speed * dt;
+    
+    // Wrap around
+    if (car.z > halfBridge + 20 * S) car.z = -halfBridge - 20 * S;
+    if (car.z < -halfBridge - 20 * S) car.z = halfBridge + 20 * S;
+    
+    // Car body
+    dummy.position.set(car.x, deckTop, car.z);
+    dummy.rotation.set(0, 0, 0);
+    dummy.scale.set(1, 1, 1);
+    dummy.updateMatrix();
+    carsInstancedMesh.setMatrixAt(i, dummy.matrix);
+    carsInstancedMesh.setColorAt(i, car.color);
+    
+    // Head/tail lights
+    const frontZ = car.z + car.direction * 2.5 * S;
+    const backZ = car.z - car.direction * 2.5 * S;
+    
+    dummy.position.set(car.x, deckTop + 0.2 * S, frontZ);
+    dummy.updateMatrix();
+    carLightsInstancedMesh.setMatrixAt(i * 2, dummy.matrix);
+    carLightsInstancedMesh.setColorAt(i * 2, car.direction > 0 ? new THREE.Color(0xffffcc) : new THREE.Color(0xff2200));
+    
+    dummy.position.set(car.x, deckTop + 0.2 * S, backZ);
+    dummy.updateMatrix();
+    carLightsInstancedMesh.setMatrixAt(i * 2 + 1, dummy.matrix);
+    carLightsInstancedMesh.setColorAt(i * 2 + 1, car.direction > 0 ? new THREE.Color(0xff2200) : new THREE.Color(0xffffcc));
+  }
+  
+  carsInstancedMesh.instanceMatrix.needsUpdate = true;
+  if (carsInstancedMesh.instanceColor) carsInstancedMesh.instanceColor.needsUpdate = true;
+  carLightsInstancedMesh.instanceMatrix.needsUpdate = true;
+  if (carLightsInstancedMesh.instanceColor) carLightsInstancedMesh.instanceColor.needsUpdate = true;
+  
+  // ── Ships ──
+  shipGroup.children.forEach(ship => {
+    ship.userData.angle += ship.userData.speed * dt;
+    const a = ship.userData.angle;
+    const r = ship.userData.radius;
+    ship.position.x = Math.cos(a) * r;
+    ship.position.z = Math.sin(a) * r * 0.6;
+    ship.position.y = Math.sin(elapsed + ship.userData.yOffset) * 0.5 * S;
+    // Face direction of travel
+    ship.rotation.y = -a + Math.PI / 2;
+  });
+  
+  // ── Birds ──
+  const flockCenter = new THREE.Vector3(
+    Math.sin(elapsed * 0.1) * 100 * S,
+    (120 + Math.sin(elapsed * 0.08) * 20) * S,
+    Math.cos(elapsed * 0.07) * 150 * S
+  );
+  
+  birdGroup.children.forEach(bird => {
+    const bd = bird.userData;
+    const t = elapsed * bd.speed;
+    
+    // Simple flocking: move toward flock center + individual offset
+    bird.position.lerp(
+      new THREE.Vector3(
+        flockCenter.x + bd.offset.x + Math.sin(t + bd.wingPhase) * 15 * S,
+        flockCenter.y + bd.offset.y + Math.sin(t * 0.7) * 5 * S,
+        flockCenter.z + bd.offset.z + Math.cos(t + bd.wingPhase) * 15 * S
+      ),
+      0.02
+    );
+    
+    // Face movement direction
+    const vel = new THREE.Vector3().subVectors(bird.position, bd.basePos).normalize();
+    if (vel.lengthSq() > 0.001) {
+      bird.lookAt(bird.position.clone().add(vel));
+    }
+    bd.basePos.copy(bird.position);
+    
+    // Wing flap via scale Y
+    bird.scale.y = 0.7 + Math.sin(elapsed * 8 + bd.wingPhase) * 0.3;
+  });
+  
+  // Controls
+  controls.update();
+  
+  // Render
+  composer.render();
+}
+
+// ─── UI ───
+function setupUI() {
+  const sTime = document.getElementById('sTime');
+  const sFog = document.getElementById('sFog');
+  const sTraffic = document.getElementById('sTraffic');
+  const sZoom = document.getElementById('sZoom');
+  
+  sTime.addEventListener('input', e => {
+    timeOfDay = parseFloat(e.target.value);
+    const h = Math.floor(timeOfDay);
+    const m = Math.floor((timeOfDay - h) * 60);
+    document.getElementById('vTime').textContent = `${h.toString().padStart(2,'0')}:${m.toString().padStart(2,'0')}`;
+  });
+  
+  sFog.addEventListener('input', e => {
+    fogDensity = parseInt(e.target.value);
+    document.getElementById('vFog').textContent = fogDensity;
+  });
+  
+  sTraffic.addEventListener('input', e => {
+    trafficDensity = parseInt(e.target.value);
+    document.getElementById('vTraffic').textContent = trafficDensity;
+  });
+  
+  sZoom.addEventListener('input', e => {
+    cameraZoom = parseFloat(e.target.value);
+    document.getElementById('vZoom').textContent = cameraZoom.toFixed(1);
+    camera.zoom = cameraZoom;
+    camera.updateProjectionMatrix();
+  });
+}
+
+// ─── RESIZE ───
+function onResize() {
+  camera.aspect = window.innerWidth / window.innerHeight;
+  camera.updateProjectionMatrix();
+  renderer.setSize(window.innerWidth, window.innerHeight);
+  composer.setSize(window.innerWidth, window.innerHeight);
+}
+
+// ─── START ───
+init();
+</script>
+</body>
+</html>
